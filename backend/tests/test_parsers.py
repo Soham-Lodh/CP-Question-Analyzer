@@ -7,7 +7,7 @@ from app.parsers import ParseError, parse_csv, parse_xlsx
 
 
 def test_csv_preserves_quoted_newlines_and_row_ids():
-    cases, errors, total = parse_csv(b'id,input,output\nalpha,"2 3\\n","5\\n"\n', 10)
+    cases, errors, total = parse_csv(b'id,input,output\nalpha,"2 3\\n","5\\n"\n', 10, cell_mode="raw")
     assert total == 1
     assert not errors
     assert cases[0].id == 'alpha'

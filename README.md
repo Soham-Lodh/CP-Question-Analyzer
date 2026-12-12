@@ -37,7 +37,7 @@ Configuration is intentionally split by runtime:
 
 The backend loads `backend/.env` automatically through `python-dotenv`. Set `ALLOWED_ORIGINS` to the exact deployed frontend origin(s), comma-separated, for example `https://auditor.example.com,https://www.auditor.example.com`. `FRONTEND_URL` documents the primary UI origin and can be used by deployment tooling.
 
-The OnlineCompiler adapter uses the native `/api/run-tests/` endpoint with raw `Authorization`, bounded retries for 429/503, local comparison, and immutable test IDs. It never runs user code in the FastAPI process. The provider may retain runs under its own policy; the app makes no deletion promise.
+The OnlineCompiler adapter discovers and validates the native compiler catalog, uses `/api/run-tests/` with raw `Authorization`, weighted in-memory reservations, bounded retries for 429/503, local comparison, and immutable test IDs. It never runs user code in the FastAPI process. Standard I/O is supported for all four languages. Function mode uses deterministic wrappers for Python typed JSON and bounded scalar signatures in C, C++, and Java; unsupported signatures are rejected. The provider may retain runs under its own policy; the app makes no deletion promise.
 
 ## Test
 
@@ -51,4 +51,4 @@ The backend tests are provider-free. A live four-language smoke run is intention
 
 ## Scope and limitations
 
-Similarity retrieval is disclosed as unavailable until a permitted local JSONL corpus is added. Function-mode wrappers are represented in the contract but should be extended per language signature before accepting arbitrary function declarations. The Groq adapter validates JSON shape and suppresses raw provider output; production deployment should add a reverse-proxy/WAF admission layer, HTTPS, CSP and provider-specific quota telemetry.
+Similarity retrieval is disclosed as unavailable until a permitted local JSONL corpus is added. Nested-array and custom-checker function contracts remain explicitly unsupported unless a deterministic wrapper/checker contract is supplied. The Groq scheduler uses process-local group reservations, rolling RPM/TPM and daily budgets; it does not provide cross-process quota coordination. Production deployment should add a reverse-proxy/WAF, HTTPS, CSP and provider-specific quota telemetry.

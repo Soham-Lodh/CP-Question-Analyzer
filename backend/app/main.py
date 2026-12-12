@@ -4,6 +4,7 @@ import io
 import json
 import time
 import uuid
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -17,6 +18,7 @@ from .config import Settings
 from .execution import CompilerAdapter
 from .llm import GroqReviewer
 from .parsers import ParseError, parse_test_file
+from .quotas import InboundRateLimiter
 from .review import ReviewService
 from .schemas import PreviewResponse, Submission
 
@@ -25,6 +27,9 @@ settings = Settings.from_env()
 http_client: httpx.AsyncClient | None = None
 groq_reviewer: GroqReviewer | None = None
 active_reviews = 0
+pending_reviews = 0
+admission_lock = asyncio.Lock()
+inbound_limiter = InboundRateLimiter()
 
 
 @asynccontextmanager
@@ -51,12 +56,12 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/readyz")
 async def readyz() -> dict[str, object]:
-    return {"ready": True, "groq_configured": bool(settings.groq_api_keys), "groq_key_count": len(settings.groq_api_keys), "groq_quota_group_count": len(settings.groq_quota_groups), "compiler_configured": bool(settings.onlinecompiler_api_key), "persistent_storage": False}
+    return {"ready": True, "groq_configured": bool(settings.groq_api_keys), "groq_key_count": len(settings.groq_api_keys), "groq_quota_group_count": len(set(settings.groq_quota_groups)), "compiler_configured": bool(settings.onlinecompiler_api_key), "persistent_storage": False}
 
 
 @app.get("/api/capabilities")
 async def capabilities() -> dict[str, object]:
-    return {"languages": ["c", "cpp", "python", "java"], "review_modes": ["quick", "complete"], "file_formats": ["csv", "xlsx"], "limits": {"max_upload_bytes": settings.max_upload_bytes, "max_test_cases": settings.max_test_cases, "max_review_seconds": settings.max_review_seconds}, "providers": {"compiler": "OnlineCompiler.io", "ai": "Groq"}, "corpus": {"available": False, "message": "Configure a permitted local corpus to enable verified similarity retrieval."}}
+    return {"languages": ["c", "cpp", "python", "java"], "review_modes": ["quick", "complete"], "file_formats": ["csv", "xlsx"], "execution_styles": ["standard_io", "function"], "test_case_modes": ["raw", "json"], "comparison_policies": ["exact", "tokens", "numeric", "json", "unordered", "custom"], "limits": {"max_upload_bytes": settings.max_upload_bytes, "max_test_cases": settings.max_test_cases, "max_review_seconds": settings.max_review_seconds, "max_output_bytes": settings.max_output_bytes, "compiler_batch_size": settings.compiler_batch_size, "compiler_pending_limit": settings.compiler_pending_limit}, "providers": {"compiler": "OnlineCompiler.io", "ai": "Groq"}, "corpus": {"available": False, "message": "Configure a permitted local corpus to enable verified similarity retrieval."}}
 
 
 @app.get("/api/templates/{format_name}")
@@ -82,11 +87,22 @@ async def read_upload(file: UploadFile) -> bytes:
     return data
 
 
+def client_identity(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    if peer in settings.trusted_proxies:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return peer
+
+
 @app.post("/api/tests/preview", response_model=PreviewResponse)
-async def preview(file: Annotated[UploadFile, File(...)]) -> PreviewResponse:
+async def preview(request: Request, file: Annotated[UploadFile, File(...)], cell_mode: str = Form("raw")) -> PreviewResponse:
+    if not await inbound_limiter.allow(client_identity(request), limit=settings.preview_requests_per_minute, burst=settings.rate_burst):
+        raise HTTPException(429, "preview rate limit exceeded", headers={"Retry-After": "60"})
     data = await read_upload(file)
     try:
-        cases, errors, total, format_name = parse_test_file(file.filename or "", data, settings.max_test_cases)
+        cases, errors, total, format_name = parse_test_file(file.filename or "", data, settings.max_test_cases, cell_mode)
     except ParseError as exc:
         raise HTTPException(422, str(exc)) from exc
     return PreviewResponse(format=format_name, cases=cases, errors=errors, total_rows=total, accepted_rows=len(cases))
@@ -94,25 +110,45 @@ async def preview(file: Annotated[UploadFile, File(...)]) -> PreviewResponse:
 
 @app.post("/api/reviews/stream")
 async def review_stream(request: Request, metadata: Annotated[str, Form(...)], file: Annotated[UploadFile, File(...)]) -> StreamingResponse:
-    global active_reviews
-    if active_reviews >= settings.max_active_reviews:
-        return JSONResponse({"detail": "review capacity is full; retry after a short wait"}, status_code=503, headers={"Retry-After": "5"})
+    global active_reviews, pending_reviews
+    reserved = False
     try:
         submission = Submission.model_validate_json(metadata)
     except Exception as exc:
         raise HTTPException(422, f"invalid submission metadata: {exc}") from exc
     if not submission.consent_external_processing:
         raise HTTPException(422, "consent_external_processing must be true before provider processing")
-    data = await read_upload(file)
+    if not await inbound_limiter.allow(client_identity(request), limit=settings.review_starts_per_minute, burst=settings.rate_burst):
+        raise HTTPException(429, "review start rate limit exceeded", headers={"Retry-After": "60"})
+    async with admission_lock:
+        if active_reviews >= settings.max_active_reviews or pending_reviews >= settings.max_pending_reviews:
+            return JSONResponse({"detail": "review capacity is full; retry after a short wait"}, status_code=503, headers={"Retry-After": "5"})
+        pending_reviews += 1
+        reserved = True
     try:
-        cases, errors, _, _ = parse_test_file(file.filename or "", data, settings.max_test_cases)
+        data = await read_upload(file)
+    except Exception:
+        async with admission_lock:
+            pending_reviews = max(0, pending_reviews - 1)
+        raise
+    try:
+        cases, errors, _, _ = parse_test_file(file.filename or "", data, settings.max_test_cases, submission.test_case_mode)
     except ParseError as exc:
+        async with admission_lock:
+            pending_reviews = max(0, pending_reviews - 1)
         raise HTTPException(422, str(exc)) from exc
     if errors:
+        async with admission_lock:
+            pending_reviews = max(0, pending_reviews - 1)
         raise HTTPException(422, {"message": "test file contains invalid rows", "errors": errors})
     if not cases:
+        async with admission_lock:
+            pending_reviews = max(0, pending_reviews - 1)
         raise HTTPException(422, "test file must contain at least one valid case")
-    active_reviews += 1
+    async with admission_lock:
+        pending_reviews = max(0, pending_reviews - 1)
+        active_reviews += 1
+        reserved = False
 
     async def events():
         global active_reviews
@@ -122,9 +158,10 @@ async def review_stream(request: Request, metadata: Annotated[str, Form(...)], f
             async for item in service.stream(submission, cases, lambda *_: _noop()):
                 yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
         finally:
-            active_reviews = max(0, active_reviews - 1)
+            async with admission_lock:
+                active_reviews = max(0, active_reviews - 1)
 
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no", "X-Content-Type-Options": "nosniff"})
 
 
 async def _noop() -> None:

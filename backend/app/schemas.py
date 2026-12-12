@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -18,12 +18,18 @@ class Constraint(StrictModel):
     relations: list[str] = Field(default_factory=list, max_length=8)
 
 
+class FunctionParameter(StrictModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    type: str = Field(min_length=1, max_length=80)
+    length: int | None = Field(default=None, ge=0, le=100_000)
+
+
 class ReferenceSolution(StrictModel):
     language: Literal["c", "cpp", "python", "java"]
     style: Literal["standard_io", "function"] = "standard_io"
     source: str = Field(min_length=1, max_length=100_000)
     entrypoint: str | None = Field(default=None, max_length=120)
-    parameters: list[str] = Field(default_factory=list, max_length=16)
+    parameters: list[FunctionParameter | str] = Field(default_factory=list, max_length=16)
     return_type: str | None = Field(default=None, max_length=100)
     mutated_parameters: list[str] = Field(default_factory=list, max_length=16)
 
@@ -50,8 +56,35 @@ class Submission(StrictModel):
     checker: str | None = Field(default=None, max_length=20_000)
     oracle: str | None = Field(default=None, max_length=20_000)
     wrong_solutions: list[str] = Field(default_factory=list, max_length=5)
-    comparison_policy: Literal["exact", "tokens", "numeric", "json"] = "tokens"
+    comparison_policy: Literal["exact", "tokens", "numeric", "json", "unordered", "custom"] = "tokens"
+    test_case_mode: Literal["raw", "json"] = "raw"
     consent_external_processing: bool = False
+
+    @model_validator(mode="after")
+    def validate_mode_contract(self) -> "Submission":
+        if self.review_mode == "complete":
+            missing: list[str] = []
+            if not self.input_format.strip():
+                missing.append("input_format")
+            if not self.output_format.strip():
+                missing.append("output_format")
+            if self.reference_solution is None:
+                missing.append("reference_solution")
+            if not self.constraints:
+                missing.append("constraints")
+            if self.time_limit_ms is None:
+                missing.append("time_limit_ms")
+            if self.memory_limit_mb is None:
+                missing.append("memory_limit_mb")
+            if not (self.editorial or "").strip():
+                missing.append("editorial")
+            if missing:
+                raise ValueError("complete review requires: " + ", ".join(missing))
+        if self.reference_solution and self.reference_solution.style == "function" and not self.reference_solution.entrypoint:
+            raise ValueError("function reference_solution requires entrypoint")
+        if self.comparison_policy == "custom" and not (self.checker or "").strip():
+            raise ValueError("custom comparison_policy requires checker source")
+        return self
 
 
 class TestCase(StrictModel):
@@ -100,12 +133,16 @@ class ModuleStatus(StrictModel):
 class ExecutionEvidence(StrictModel):
     test_id: str
     status: Literal["passed", "wrong_answer", "compile_error", "runtime_error", "timeout", "memory_limit", "skipped", "unavailable", "inconclusive"]
+    input: str | None = None
     expected: str | None = None
     actual: str | None = None
     error: str | None = None
     runtime_ms: float | None = None
     memory_kb: float | None = None
     provider_status: str | None = None
+    truncated: bool = False
+    exit_code: int | None = None
+    signal: str | None = None
 
 
 class Report(StrictModel):
