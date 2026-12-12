@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import io
+import json
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+import httpx
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from openpyxl import Workbook
+
+from .config import Settings
+from .execution import CompilerAdapter
+from .llm import GroqReviewer
+from .parsers import ParseError, parse_test_file
+from .review import ReviewService
+from .schemas import PreviewResponse, Submission
+
+
+settings = Settings.from_env()
+http_client: httpx.AsyncClient | None = None
+active_reviews = 0
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global http_client
+    http_client = httpx.AsyncClient(follow_redirects=False, limits=httpx.Limits(max_connections=8, max_keepalive_connections=4))
+    yield
+    await http_client.aclose()
+    http_client = None
+
+
+app = FastAPI(title="CP Problem Auditor", version="0.1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["*"])
+
+
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+async def readyz() -> dict[str, object]:
+    return {"ready": True, "groq_configured": bool(settings.groq_api_keys), "compiler_configured": bool(settings.onlinecompiler_api_key), "persistent_storage": False}
+
+
+@app.get("/api/capabilities")
+async def capabilities() -> dict[str, object]:
+    return {"languages": ["c", "cpp", "python", "java"], "review_modes": ["quick", "complete"], "file_formats": ["csv", "xlsx"], "limits": {"max_upload_bytes": settings.max_upload_bytes, "max_test_cases": settings.max_test_cases, "max_review_seconds": settings.max_review_seconds}, "providers": {"compiler": "OnlineCompiler.io", "ai": "Groq"}, "corpus": {"available": False, "message": "Configure a permitted local corpus to enable verified similarity retrieval."}}
+
+
+@app.get("/api/templates/{format_name}")
+async def template(format_name: str) -> Response:
+    if format_name == "csv":
+        body = 'id,input,output,category,explanation\ncase-1,"2 3","5",sample,"Add two integers"\n'
+        return Response(content=body, media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="test-cases-template.csv"'})
+    if format_name == "xlsx":
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["id", "input", "output", "category", "explanation"])
+        sheet.append(["case-1", "2 3", "5", "sample", "Add two integers"])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        return Response(content=buffer.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": 'attachment; filename="test-cases-template.xlsx"'})
+    raise HTTPException(404, "format must be csv or xlsx")
+
+
+async def read_upload(file: UploadFile) -> bytes:
+    data = await file.read(settings.max_upload_bytes + 1)
+    if len(data) > settings.max_upload_bytes:
+        raise HTTPException(413, f"file exceeds {settings.max_upload_bytes} bytes")
+    return data
+
+
+@app.post("/api/tests/preview", response_model=PreviewResponse)
+async def preview(file: Annotated[UploadFile, File(...)]) -> PreviewResponse:
+    data = await read_upload(file)
+    try:
+        cases, errors, total, format_name = parse_test_file(file.filename or "", data, settings.max_test_cases)
+    except ParseError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return PreviewResponse(format=format_name, cases=cases, errors=errors, total_rows=total, accepted_rows=len(cases))
+
+
+@app.post("/api/reviews/stream")
+async def review_stream(request: Request, metadata: Annotated[str, Form(...)], file: Annotated[UploadFile, File(...)]) -> StreamingResponse:
+    global active_reviews
+    if active_reviews >= settings.max_active_reviews:
+        return JSONResponse({"detail": "review capacity is full; retry after a short wait"}, status_code=503, headers={"Retry-After": "5"})
+    try:
+        submission = Submission.model_validate_json(metadata)
+    except Exception as exc:
+        raise HTTPException(422, f"invalid submission metadata: {exc}") from exc
+    if not submission.consent_external_processing:
+        raise HTTPException(422, "consent_external_processing must be true before provider processing")
+    data = await read_upload(file)
+    try:
+        cases, errors, _, _ = parse_test_file(file.filename or "", data, settings.max_test_cases)
+    except ParseError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if errors:
+        raise HTTPException(422, {"message": "test file contains invalid rows", "errors": errors})
+    if not cases:
+        raise HTTPException(422, "test file must contain at least one valid case")
+    active_reviews += 1
+
+    async def events():
+        global active_reviews
+        try:
+            assert http_client is not None
+            service = ReviewService(settings, CompilerAdapter(settings, http_client), GroqReviewer(settings))
+            async for item in service.stream(submission, cases, lambda *_: _noop()):
+                yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+        finally:
+            active_reviews = max(0, active_reviews - 1)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+
+
+async def _noop() -> None:
+    return None

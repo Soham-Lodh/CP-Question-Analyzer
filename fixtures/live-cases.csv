@@ -1,0 +1,3 @@
+id,input,output,category,explanation
+positive,2 3,5,sample,Add the two inputs.
+negative,-1 1,0,boundary,Negative and positive values cancel.
