@@ -23,16 +23,21 @@ from .schemas import PreviewResponse, Submission
 
 settings = Settings.from_env()
 http_client: httpx.AsyncClient | None = None
+groq_reviewer: GroqReviewer | None = None
 active_reviews = 0
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global http_client
+    global http_client, groq_reviewer
     http_client = httpx.AsyncClient(follow_redirects=False, limits=httpx.Limits(max_connections=8, max_keepalive_connections=4))
+    groq_reviewer = GroqReviewer(settings)
     yield
+    if groq_reviewer is not None:
+        await groq_reviewer.aclose()
     await http_client.aclose()
     http_client = None
+    groq_reviewer = None
 
 
 app = FastAPI(title="CP Problem Auditor", version="0.1.0", lifespan=lifespan)
@@ -46,7 +51,7 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/readyz")
 async def readyz() -> dict[str, object]:
-    return {"ready": True, "groq_configured": bool(settings.groq_api_keys), "compiler_configured": bool(settings.onlinecompiler_api_key), "persistent_storage": False}
+    return {"ready": True, "groq_configured": bool(settings.groq_api_keys), "groq_key_count": len(settings.groq_api_keys), "groq_quota_group_count": len(settings.groq_quota_groups), "compiler_configured": bool(settings.onlinecompiler_api_key), "persistent_storage": False}
 
 
 @app.get("/api/capabilities")
@@ -113,7 +118,7 @@ async def review_stream(request: Request, metadata: Annotated[str, Form(...)], f
         global active_reviews
         try:
             assert http_client is not None
-            service = ReviewService(settings, CompilerAdapter(settings, http_client), GroqReviewer(settings))
+            service = ReviewService(settings, CompilerAdapter(settings, http_client), groq_reviewer or GroqReviewer(settings))
             async for item in service.stream(submission, cases, lambda *_: _noop()):
                 yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
         finally:
