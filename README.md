@@ -5,7 +5,9 @@
 
 Pulsecheck is a privacy-conscious review workspace for problem setters. It accepts a problem statement, optional intended algorithm/editorial/reference solution, and a CSV/XLSX test matrix. The file is parsed locally in the FastAPI request, normalized into typed test cases, then optionally sent to OnlineCompiler.io for remote execution and Groq for structured audit modules.
 
-There is no database, Redis, authentication, server-side report history, persistent cache, local execution of submitted code, or frontend secret. The report lives in the browser until the user downloads it.
+There is no database, Redis, authentication, server-side report history, persistent cache, local execution of submitted code, or frontend secret. This report lives in the browser until the user downloads it.
+
+Made by TEAM ASYNC ARCHITECTS
 
 Live URL: https://cp-question-analytics.vercel.app
 
